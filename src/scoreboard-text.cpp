@@ -13,8 +13,24 @@
 // All normal text options (font, color, outline, gradient...) come from the
 // built-in OBS text source, which this plugin wraps.
 
+#ifdef _WIN32
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <shobjidl.h>
+#include <shlobj.h>
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "uuid.lib")
+#endif
+
 #include <obs-module.h>
+#include <obs-frontend-api.h>
 #include <util/platform.h>
+#include <util/bmem.h>
+
+#include <atomic>
+#include <mutex>
 
 #include <algorithm>
 #include <cctype>
@@ -526,6 +542,223 @@ static bool load_entries(const std::string &folder, const std::string &srcid, st
 }
 
 /* ------------------------------------------------------------------ */
+/* Global settings: data folder (set from Tools menu)                  */
+/* ------------------------------------------------------------------ */
+
+static std::mutex g_mx;
+static std::string g_folder;
+static std::atomic<uint64_t> g_gen{1}; // bumps whenever the folder changes
+
+static std::string get_folder()
+{
+	std::lock_guard<std::mutex> l(g_mx);
+	return g_folder;
+}
+
+static void save_config()
+{
+	char *dir = obs_module_config_path("");
+	if (dir) {
+		os_mkdirs(dir);
+		bfree(dir);
+	}
+	char *path = obs_module_config_path("config.json");
+	if (!path)
+		return;
+	obs_data_t *d = obs_data_create();
+	obs_data_set_string(d, "folder", get_folder().c_str());
+	obs_data_save_json_safe(d, path, "tmp", "bak");
+	obs_data_release(d);
+	bfree(path);
+}
+
+static void load_config()
+{
+	char *path = obs_module_config_path("config.json");
+	if (!path)
+		return;
+	obs_data_t *d = obs_data_create_from_json_file(path);
+	if (d) {
+		std::lock_guard<std::mutex> l(g_mx);
+		g_folder = obs_data_get_string(d, "folder");
+		obs_data_release(d);
+	}
+	bfree(path);
+}
+
+static void set_folder(const std::string &f)
+{
+	{
+		std::lock_guard<std::mutex> l(g_mx);
+		g_folder = f;
+	}
+	g_gen++;
+	save_config();
+}
+
+#ifdef _WIN32
+static std::wstring utf8_to_wide(const std::string &s)
+{
+	if (s.empty())
+		return L"";
+	int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+	std::wstring w((size_t)std::max(n, 1) - 1, L'\0');
+	MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
+	return w;
+}
+
+static std::string wide_to_utf8(const wchar_t *w)
+{
+	int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+	std::string s((size_t)std::max(n, 1) - 1, '\0');
+	WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
+	return s;
+}
+#endif
+
+static void pick_folder_cb(void *)
+{
+#ifdef _WIN32
+	HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+	IFileDialog *dlg = nullptr;
+	if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) {
+		DWORD opts = 0;
+		dlg->GetOptions(&opts);
+		dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+		dlg->SetTitle(L"Select the folder with scoreboard.json / StatCrew XML files");
+
+		std::string cur = get_folder();
+		if (!cur.empty()) {
+			IShellItem *start = nullptr;
+			if (SUCCEEDED(SHCreateItemFromParsingName(utf8_to_wide(cur).c_str(), nullptr,
+								  IID_PPV_ARGS(&start)))) {
+				dlg->SetFolder(start);
+				start->Release();
+			}
+		}
+
+		HWND parent = (HWND)obs_frontend_get_main_window_handle();
+		if (SUCCEEDED(dlg->Show(parent))) {
+			IShellItem *item = nullptr;
+			if (SUCCEEDED(dlg->GetResult(&item))) {
+				PWSTR w = nullptr;
+				if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &w))) {
+					set_folder(wide_to_utf8(w));
+					CoTaskMemFree(w);
+				}
+				item->Release();
+			}
+		}
+		dlg->Release();
+	}
+	if (SUCCEEDED(co))
+		CoUninitialize();
+#else
+	blog(LOG_WARNING, "[scoreboard-text] folder picker is only implemented on Windows");
+#endif
+}
+
+/* ------------------------------------------------------------------ */
+/* Shared file cache: each data file is checked at most once per frame */
+/* no matter how many sources use it.                                  */
+/* ------------------------------------------------------------------ */
+
+static const int kNumSources = (int)(sizeof(kSources) / sizeof(kSources[0]));
+
+static int src_index(const std::string &id)
+{
+	for (int i = 0; i < kNumSources; i++)
+		if (id == kSources[i].id)
+			return i;
+	return -1;
+}
+
+struct FileCache {
+	fs::file_time_type mtime;
+	uintmax_t size = 0;
+	bool have_stamp = false;
+	bool ok = false;
+	uint64_t version = 0;
+	uint64_t folder_gen = 0;
+	uint64_t last_check = 0;
+	std::unordered_map<std::string, std::string> values;
+};
+
+static std::mutex g_cache_mx;
+static FileCache g_cache[6];
+
+// Re-checks the file if needed and returns the cache version. The version
+// changes only when the contents (or availability) changed.
+static uint64_t cache_update(int idx)
+{
+	std::lock_guard<std::mutex> l(g_cache_mx);
+	FileCache &c = g_cache[idx];
+
+	uint64_t gen = g_gen.load();
+	uint64_t now = os_gettime_ns();
+	bool gen_changed = gen != c.folder_gen;
+	if (!gen_changed && now - c.last_check < 2000000ULL) // at most once per ~2 ms
+		return c.version;
+	c.last_check = now;
+
+	std::string folder = get_folder();
+	std::error_code ec1, ec2;
+	fs::path p = fs::u8path(folder) / kSources[idx].file;
+	auto mt = fs::last_write_time(p, ec1);
+	auto sz = fs::file_size(p, ec2);
+
+	if (folder.empty() || ec1 || ec2) {
+		if (c.ok || gen_changed) {
+			c.ok = false;
+			c.values.clear();
+			c.version++;
+		}
+		c.have_stamp = false;
+		c.folder_gen = gen;
+		return c.version;
+	}
+
+	if (!gen_changed && c.have_stamp && mt == c.mtime && sz == c.size)
+		return c.version;
+
+	std::vector<Entry> es;
+	if (load_entries(folder, kSources[idx].id, es)) {
+		c.values.clear();
+		for (auto &e : es)
+			c.values.emplace(e.key, std::move(e.value));
+		c.mtime = mt;
+		c.size = sz;
+		c.have_stamp = true;
+		c.ok = true;
+		c.folder_gen = gen;
+		c.version++;
+	} else {
+		// unreadable or half-written: retry on the very next check
+		c.have_stamp = false;
+		if (gen_changed) {
+			c.ok = false;
+			c.values.clear();
+			c.folder_gen = gen;
+			c.version++;
+		}
+	}
+	return c.version;
+}
+
+static bool cache_lookup(int idx, const std::string &key, std::string &out)
+{
+	std::lock_guard<std::mutex> l(g_cache_mx);
+	auto &c = g_cache[idx];
+	if (!c.ok)
+		return false;
+	auto it = c.values.find(key);
+	if (it == c.values.end())
+		return false;
+	out = it->second;
+	return true;
+}
+
+/* ------------------------------------------------------------------ */
 /* Source implementation                                               */
 /* ------------------------------------------------------------------ */
 
@@ -535,15 +768,12 @@ struct st_data {
 	obs_data_t *inner_settings = nullptr;
 	const char *inner_id = nullptr;
 
-	std::string folder, src, key, prefix, suffix, fallback;
+	std::string src, key, prefix, suffix, fallback;
 	bool upper = false;
 	bool trim_ws = true;
-	float poll_ms = 250.f;
-	float acc = 0.f;
 
-	bool have_stamp = false;
-	fs::file_time_type last_mtime;
-	uintmax_t last_size = 0;
+	int seen_idx = -1;
+	uint64_t seen_ver = 0;
 	std::string shown;
 };
 
@@ -574,35 +804,14 @@ static void refresh(st_data *d, bool force)
 	std::string value;
 	bool got = false;
 
-	const SrcDef *sd = find_src(d->src);
-	if (sd && !d->folder.empty() && !d->key.empty()) {
-		fs::path p = fs::u8path(d->folder) / sd->file;
-		std::error_code ec1, ec2;
-		auto mt = fs::last_write_time(p, ec1);
-		auto sz = fs::file_size(p, ec2);
-		if (!ec1 && !ec2) {
-			if (!force && d->have_stamp && mt == d->last_mtime && sz == d->last_size)
-				return; // unchanged
-			std::vector<Entry> es;
-			if (load_entries(d->folder, d->src, es)) {
-				d->last_mtime = mt;
-				d->last_size = sz;
-				d->have_stamp = true;
-				for (const auto &e : es) {
-					if (e.key == d->key) {
-						value = e.value;
-						got = true;
-						break;
-					}
-				}
-			} else {
-				d->have_stamp = false;
-				if (!force)
-					return; // likely mid-write; retry next poll
-			}
-		} else {
-			d->have_stamp = false;
-		}
+	int idx = src_index(d->src);
+	if (idx >= 0 && !d->key.empty()) {
+		uint64_t ver = cache_update(idx);
+		if (!force && idx == d->seen_idx && ver == d->seen_ver)
+			return; // nothing changed since last frame
+		d->seen_idx = idx;
+		d->seen_ver = ver;
+		got = cache_lookup(idx, d->key, value);
 	}
 
 	if (got && d->trim_ws)
@@ -628,7 +837,6 @@ static const char *st_get_name(void *)
 static void st_update(void *data, obs_data_t *s)
 {
 	auto *d = (st_data *)data;
-	d->folder = obs_data_get_string(s, "folder");
 	d->src = obs_data_get_string(s, "source");
 	d->key = obs_data_get_string(s, "element");
 	d->prefix = obs_data_get_string(s, "prefix");
@@ -636,14 +844,13 @@ static void st_update(void *data, obs_data_t *s)
 	d->fallback = obs_data_get_string(s, "fallback");
 	d->upper = obs_data_get_bool(s, "upper");
 	d->trim_ws = obs_data_get_bool(s, "trim");
-	d->poll_ms = (float)std::max<long long>(50, obs_data_get_int(s, "poll_ms"));
 
 	if (d->inner_settings)
 		obs_data_release(d->inner_settings);
 	d->inner_settings = obs_data_create();
 	obs_data_apply(d->inner_settings, s);
 
-	d->have_stamp = false;
+	d->seen_idx = -1;
 	refresh(d, true);
 }
 
@@ -680,7 +887,6 @@ static void st_defaults(obs_data_t *s)
 		}
 	}
 	obs_data_set_default_string(s, "source", "scoreboard");
-	obs_data_set_default_int(s, "poll_ms", 250);
 	obs_data_set_default_bool(s, "trim", true);
 	obs_data_set_default_string(s, "fallback", "");
 }
@@ -694,7 +900,7 @@ static void populate(obs_properties_t *props, obs_data_t *s)
 		return;
 	obs_property_list_clear(lp);
 
-	std::string folder = obs_data_get_string(s, "folder");
+	std::string folder = get_folder();
 	std::string src = obs_data_get_string(s, "source");
 	std::string cur = obs_data_get_string(s, "element");
 	std::string filt = lower(obs_data_get_string(s, "filter"));
@@ -725,7 +931,9 @@ static void populate(obs_properties_t *props, obs_data_t *s)
 	}
 	if (!ok) {
 		const SrcDef *sd = find_src(src);
-		std::string name = std::string("(can't read ") + (sd ? sd->file : "file") + " - check folder)";
+		std::string name = folder.empty()
+					   ? std::string("(no data folder set - use Tools menu)")
+					   : std::string("(can't read ") + (sd ? sd->file : "file") + " in the data folder)";
 		obs_property_list_insert_string(lp, 0, name.c_str(), "");
 	}
 }
@@ -750,8 +958,10 @@ static obs_properties_t *st_properties(void *data)
 	auto *d = (st_data *)data;
 	obs_properties_t *p = obs_properties_create();
 
-	obs_property_t *pf = obs_properties_add_path(p, "folder", "Data Folder", OBS_PATH_DIRECTORY, nullptr, nullptr);
-	obs_property_set_modified_callback(pf, on_changed);
+	std::string f = get_folder();
+	std::string info = f.empty() ? "Data folder: NOT SET. Choose it in the OBS Tools menu > Scoreboard Text Data Folder..."
+				     : "Data folder (change in Tools menu): " + f;
+	obs_properties_add_text(p, "folderinfo", info.c_str(), OBS_TEXT_INFO);
 
 	obs_property_t *ps = obs_properties_add_list(p, "source", "Source", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
 	for (const auto &s : kSources)
@@ -759,7 +969,7 @@ static obs_properties_t *st_properties(void *data)
 	obs_property_set_modified_callback(ps, on_changed);
 
 	obs_property_t *pfl = obs_properties_add_text(p, "filter", "Filter Elements", OBS_TEXT_DEFAULT);
-	obs_property_set_long_description(pfl, "Type part of a name (e.g. 'home player 1') to shorten the Element list");
+	obs_property_set_long_description(pfl, "Type part of a name (e.g. 'home in-game player 1') to shorten the Element list");
 	obs_property_set_modified_callback(pfl, on_changed);
 
 	obs_properties_add_list(p, "element", "Element", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
@@ -770,8 +980,6 @@ static obs_properties_t *st_properties(void *data)
 	obs_properties_add_text(p, "fallback", "Text If Unavailable", OBS_TEXT_DEFAULT);
 	obs_properties_add_bool(p, "trim", "Trim Spaces Around Value");
 	obs_properties_add_bool(p, "upper", "Force Uppercase");
-	obs_property_t *pp = obs_properties_add_int(p, "poll_ms", "Check Interval (ms)", 50, 10000, 50);
-	(void)pp;
 
 	if (d->inner) {
 		obs_properties_t *ip = obs_source_properties(d->inner);
@@ -791,14 +999,10 @@ static obs_properties_t *st_properties(void *data)
 
 /* ---- runtime ---- */
 
-static void st_tick(void *data, float seconds)
+// Runs every video frame, so changes show up within one frame.
+static void st_tick(void *data, float)
 {
-	auto *d = (st_data *)data;
-	d->acc += seconds * 1000.f;
-	if (d->acc < d->poll_ms)
-		return;
-	d->acc = 0.f;
-	refresh(d, false);
+	refresh((st_data *)data, false);
 }
 
 static void st_render(void *data, gs_effect_t *)
@@ -852,6 +1056,8 @@ static obs_source_info st_info = {};
 
 bool obs_module_load(void)
 {
+	load_config();
+
 	st_info.id = "scoreboard_text";
 	st_info.type = OBS_SOURCE_TYPE_INPUT;
 	st_info.output_flags = OBS_SOURCE_VIDEO;
@@ -871,6 +1077,8 @@ bool obs_module_load(void)
 	st_info.activate = st_activate;
 	st_info.deactivate = st_deactivate;
 	obs_register_source(&st_info);
+
+	obs_frontend_add_tools_menu_item("Scoreboard Text Data Folder...", pick_folder_cb, nullptr);
 	return true;
 }
 
