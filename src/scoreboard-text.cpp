@@ -1,0 +1,1234 @@
+// Scoreboard / StatCrew Text Source for OBS Studio
+//
+// A text source whose content is pulled live from a data file in a folder:
+//   scoreboard.json  (Scoreboard Data)
+//   bbgame.xml       (StatCrew Basketball)
+//   sogame.xml       (StatCrew Soccer)
+//   vbgame.xml       (StatCrew Volleyball)
+//   fbgame.xml       (StatCrew Football)
+//   hkgame.xml       (StatCrew Hockey)
+//
+// The "Element" dropdown is built by reading the actual file, so every field
+// that exists in your data (JSON keys, XML attributes) is selectable.
+// All normal text options (font, color, outline, gradient...) come from the
+// built-in OBS text source, which this plugin wraps.
+
+#include <obs-module.h>
+#include <obs-frontend-api.h>
+#include <util/platform.h>
+#include <util/bmem.h>
+
+#include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QDir>
+#include <QFileDialog>
+#include <QFormLayout>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QObject>
+#include <QPushButton>
+#include <QString>
+#include <QStringList>
+#include <QWidget>
+
+#include <atomic>
+#include <mutex>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+OBS_DECLARE_MODULE()
+
+namespace fs = std::filesystem;
+
+/* ------------------------------------------------------------------ */
+/* Data model                                                          */
+/* ------------------------------------------------------------------ */
+
+struct Entry {
+	std::string key;   // stable path used to look the value up
+	std::string label; // human readable name shown in the dropdown
+	std::string value; // current value
+};
+
+struct SrcDef {
+	const char *id;
+	const char *label;
+	const char *file;
+};
+
+static const SrcDef kSources[] = {
+	{"scoreboard", "Scoreboard Data", "scoreboard.json"},
+	{"bb", "StatCrew Basketball", "bbgame.xml"},
+	{"so", "StatCrew Soccer", "sogame.xml"},
+	{"vb", "StatCrew Volleyball", "vbgame.xml"},
+	{"fb", "StatCrew Football", "fbgame.xml"},
+	{"hk", "StatCrew Hockey", "hkgame.xml"},
+	{"fl", "FinishLynx", "results.json"},
+	{"fbstats", "Atha-Group Football Stats", "stats.json"},
+};
+
+static const SrcDef *find_src(const std::string &id)
+{
+	for (const auto &s : kSources)
+		if (id == s.id)
+			return &s;
+	return nullptr;
+}
+
+static const size_t kMaxEntries = 8000;
+
+static std::string join(const std::string &a, const std::string &b, const char *sep)
+{
+	if (b.empty())
+		return a;
+	return a.empty() ? b : a + sep + b;
+}
+
+static std::string lower(std::string s)
+{
+	for (auto &c : s)
+		c = (char)std::tolower((unsigned char)c);
+	return s;
+}
+
+static std::string trim(const std::string &s)
+{
+	size_t a = 0, b = s.size();
+	while (a < b && std::isspace((unsigned char)s[a]))
+		a++;
+	while (b > a && std::isspace((unsigned char)s[b - 1]))
+		b--;
+	return s.substr(a, b - a);
+}
+
+static std::string capitalize(std::string s)
+{
+	if (!s.empty())
+		s[0] = (char)std::toupper((unsigned char)s[0]);
+	return s;
+}
+
+static bool read_file(const fs::path &p, std::string &out)
+{
+	std::ifstream f(p, std::ios::binary);
+	if (!f)
+		return false;
+	std::stringstream ss;
+	ss << f.rdbuf();
+	out = ss.str();
+	// strip UTF-8 BOM
+	if (out.size() >= 3 && (unsigned char)out[0] == 0xEF && (unsigned char)out[1] == 0xBB &&
+	    (unsigned char)out[2] == 0xBF)
+		out.erase(0, 3);
+	return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* JSON (scoreboard.json) via libobs' obs_data                         */
+/* ------------------------------------------------------------------ */
+
+static std::string item_to_string(obs_data_item_t *it)
+{
+	switch (obs_data_item_gettype(it)) {
+	case OBS_DATA_STRING:
+		return obs_data_item_get_string(it);
+	case OBS_DATA_NUMBER:
+		if (obs_data_item_numtype(it) == OBS_DATA_NUM_INT)
+			return std::to_string(obs_data_item_get_int(it));
+		else {
+			char b[64];
+			double dv = obs_data_item_get_double(it);
+			if (dv == (double)(long long)dv)
+				snprintf(b, sizeof b, "%.1f", dv); // 0.0 stays "0.0"
+			else
+				snprintf(b, sizeof b, "%g", dv);
+			return b;
+		}
+	case OBS_DATA_BOOLEAN:
+		return obs_data_item_get_bool(it) ? "true" : "false";
+	default:
+		return "";
+	}
+}
+
+// Friendly names for scoreboard.json keys; the raw key is always appended in
+// parentheses so the list stays searchable by the names you already know.
+static const char *friendly_json(const std::string &k)
+{
+	static const std::unordered_map<std::string, const char *> m = {
+		{"hscore", "Home Score"},          {"vscore", "Visitor Score"},
+		{"theDiff", "Score Difference"},   {"hname", "Home Name"},
+		{"vname", "Visitor Name"},         {"period", "Period"},
+		{"clock", "Clock"},                {"timer", "Shot/Play Clock"},
+		{"toClock", "Timeout Clock"},      {"htol", "Home Timeouts"},
+		{"vtol", "Visitor Timeouts"},      {"ballon", "Ball On"},
+		{"togo", "To Go"},                 {"down", "Down"},
+		{"hposs", "Home Possession"},      {"vposs", "Visitor Possession"},
+		{"hsog", "Home Shots On Goal"},    {"vsog", "Visitor Shots On Goal"},
+		{"hsaves", "Home Saves"},          {"vsaves", "Visitor Saves"},
+		{"balls", "Balls"},                {"strikes", "Strikes"},
+		{"outs", "Outs"},                  {"inning", "Inning"},
+		{"atbat", "At Bat"},               {"hhits", "Home Hits"},
+		{"herrs", "Home Errors"},          {"vhits", "Visitor Hits"},
+		{"verrs", "Visitor Errors"},       {"hfls", "Home Team Fouls"},
+		{"vfls", "Visitor Team Fouls"},    {"hstatno", "Home Stat Numbers"},
+		{"hstatname", "Home Stat Names"},  {"hstatfls", "Home Stat Fouls"},
+		{"hstatpts", "Home Stat Points"},  {"vstatno", "Visitor Stat Numbers"},
+		{"vstatname", "Visitor Stat Names"}, {"vstatfls", "Visitor Stat Fouls"},
+		{"vstatpts", "Visitor Stat Points"},
+	};
+	auto it = m.find(k);
+	return it == m.end() ? nullptr : it->second;
+}
+
+static std::string camel_split(const std::string &s)
+{
+	std::string o;
+	for (size_t i = 0; i < s.size(); i++) {
+		char c = s[i];
+		if (c == '_') {
+			o += ' ';
+			continue;
+		}
+		if (i > 0 && std::isupper((unsigned char)c) && std::islower((unsigned char)s[i - 1]))
+			o += ' ';
+		o += c;
+	}
+	return o;
+}
+
+// Label for a top-level JSON key, or "" if there is no friendly name.
+static std::string json_friendly_label(const std::string &name)
+{
+	if (const char *f = friendly_json(name))
+		return f;
+
+	// FinishLynx: Slot<N><Field>, e.g. Slot3Name -> "Slot 3 Name"
+	if (name.size() > 5 && name.compare(0, 4, "Slot") == 0 && std::isdigit((unsigned char)name[4])) {
+		size_t i = 4;
+		while (i < name.size() && std::isdigit((unsigned char)name[i]))
+			i++;
+		std::string field = name.substr(i);
+		field = (field == "ReacTime") ? "Reaction Time" : camel_split(field);
+		return "Slot " + name.substr(4, i - 4) + " " + field;
+	}
+
+	static const std::unordered_map<std::string, const char *> fl = {
+		{"Status", "Status"},         {"EventName", "Event Name"},   {"WindInformation", "Wind"},
+		{"EventNo", "Event Number"},  {"RoundNo", "Round Number"},   {"HeatNo", "Heat Number"},
+		{"EventRoundHeat", "Event-Round-Heat"}, {"TimingMode", "Timing Mode"},
+		{"RunnerCount", "Runner Count"}, {"running_time", "Running Time"},
+		{"meet_record", "Meet Record"}, {"message", "Message"},
+	};
+	if (auto it = fl.find(name); it != fl.end())
+		return it->second;
+
+	// Atha-Group football stats.json: h<stat> / v<stat> / prev<stat>
+	static const std::unordered_map<std::string, const char *> fb = {
+		{"passing", "Passing"},   {"rushing", "Rushing"},     {"total", "Total Offense"},
+		{"rushavg", "Rush Avg"},  {"passavg", "Pass Avg"},    {"cai", "Comp-Att-Int"},
+		{"posstime", "Possession Time"}, {"1st", "1st Downs"}, {"kickret", "Kick Returns"},
+		{"puntret", "Punt Returns"}, {"pen", "Penalties"},    {"intyds", "Interception Yards"},
+		{"tfl", "Tackles For Loss"},
+	};
+	static const std::unordered_map<std::string, const char *> prev = {
+		{"team", "Team"},           {"teamname", "Team Name"},   {"passplays", "Pass Plays"},
+		{"rushplays", "Rush Plays"}, {"totalplays", "Total Plays"}, {"time", "Time"},
+		{"result", "Result"},       {"start", "Start"},          {"end", "End"},
+		{"startspot", "Start Spot"}, {"endspot", "End Spot"},
+	};
+	if (name.compare(0, 4, "prev") == 0) {
+		std::string rest = name.substr(4);
+		if (auto it = prev.find(rest); it != prev.end())
+			return std::string("Previous Drive ") + it->second;
+		if (auto it = fb.find(rest); it != fb.end())
+			return std::string("Previous Drive ") + it->second;
+	} else if (!name.empty() && (name[0] == 'h' || name[0] == 'v')) {
+		if (auto it = fb.find(name.substr(1)); it != fb.end())
+			return std::string(name[0] == 'h' ? "Home " : "Visitor ") + it->second;
+	}
+	return "";
+}
+
+static void flatten_json(obs_data_t *d, const std::string &key, const std::string &label,
+			 std::vector<Entry> &out)
+{
+	for (obs_data_item_t *it = obs_data_first(d); it; obs_data_item_next(&it)) {
+		if (out.size() >= kMaxEntries)
+			return;
+		const char *n = obs_data_item_get_name(it);
+		std::string name = n ? n : "";
+		std::string k = name.empty() ? key : join(key, name, "/");
+		std::string l = name.empty() ? label : join(label, name, " ");
+
+		switch (obs_data_item_gettype(it)) {
+		case OBS_DATA_OBJECT: {
+			obs_data_t *o = obs_data_item_get_obj(it);
+			if (o) {
+				flatten_json(o, k, l, out);
+				obs_data_release(o);
+			}
+			break;
+		}
+		case OBS_DATA_ARRAY: {
+			obs_data_array_t *a = obs_data_item_get_array(it);
+			if (a) {
+				size_t c = obs_data_array_count(a);
+				for (size_t i = 0; i < c; i++) {
+					obs_data_t *o = obs_data_array_item(a, i);
+					if (o) {
+						std::string idx = std::to_string(i + 1);
+						flatten_json(o, k + "[" + idx + "]", l + " " + idx, out);
+						obs_data_release(o);
+					}
+				}
+				obs_data_array_release(a);
+			}
+			break;
+		}
+		default: {
+			std::string v = item_to_string(it);
+			if (l == name) {
+				std::string fl = json_friendly_label(name);
+				if (!fl.empty())
+					l = fl + " (" + name + ")";
+			}
+			out.push_back({k, l, v});
+			// multi-line values (e.g. hstatname) also get one entry per line
+			if (v.find('\n') != std::string::npos) {
+				size_t start = 0;
+				int ln = 1;
+				while (start <= v.size()) {
+					size_t e = v.find('\n', start);
+					if (e == std::string::npos)
+						e = v.size();
+					std::string line = v.substr(start, e - start);
+					if (!line.empty() && line.back() == '\r')
+						line.pop_back();
+					out.push_back({k + "#" + std::to_string(ln), l + " - Line " + std::to_string(ln), line});
+					ln++;
+					start = e + 1;
+				}
+			}
+			break;
+		}
+		}
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Minimal XML parser (StatCrew files are plain, well-formed XML)      */
+/* ------------------------------------------------------------------ */
+
+struct XNode {
+	std::string name;
+	std::string text;
+	std::vector<std::pair<std::string, std::string>> attrs;
+	std::vector<XNode> kids;
+};
+
+static std::string xml_decode(const std::string &s)
+{
+	if (s.find('&') == std::string::npos)
+		return s;
+	std::string o;
+	o.reserve(s.size());
+	for (size_t i = 0; i < s.size(); i++) {
+		if (s[i] == '&') {
+			size_t j = s.find(';', i);
+			if (j != std::string::npos && j - i <= 8) {
+				std::string e = s.substr(i + 1, j - i - 1);
+				if (e == "amp") { o += '&'; i = j; continue; }
+				if (e == "lt") { o += '<'; i = j; continue; }
+				if (e == "gt") { o += '>'; i = j; continue; }
+				if (e == "quot") { o += '"'; i = j; continue; }
+				if (e == "apos") { o += '\''; i = j; continue; }
+				if (!e.empty() && e[0] == '#') {
+					long cp = (e.size() > 1 && (e[1] == 'x' || e[1] == 'X'))
+							  ? strtol(e.c_str() + 2, nullptr, 16)
+							  : strtol(e.c_str() + 1, nullptr, 10);
+					if (cp > 0 && cp < 0x80) {
+						o += (char)cp;
+						i = j;
+						continue;
+					}
+					if (cp >= 0x80 && cp < 0x800) {
+						o += (char)(0xC0 | (cp >> 6));
+						o += (char)(0x80 | (cp & 0x3F));
+						i = j;
+						continue;
+					}
+					if (cp >= 0x800 && cp < 0x10000) {
+						o += (char)(0xE0 | (cp >> 12));
+						o += (char)(0x80 | ((cp >> 6) & 0x3F));
+						o += (char)(0x80 | (cp & 0x3F));
+						i = j;
+						continue;
+					}
+				}
+			}
+		}
+		o += s[i];
+	}
+	return o;
+}
+
+static bool xml_parse(const std::string &s, XNode &root)
+{
+	XNode doc;
+	std::vector<XNode *> stack{&doc};
+	const size_t n = s.size();
+	size_t i = 0;
+
+	while (i < n) {
+		if (s[i] != '<') {
+			size_t j = s.find('<', i);
+			if (j == std::string::npos)
+				j = n;
+			if (stack.size() > 1)
+				stack.back()->text += xml_decode(s.substr(i, j - i));
+			i = j;
+			continue;
+		}
+		if (s.compare(i, 4, "<!--") == 0) {
+			size_t j = s.find("-->", i + 4);
+			if (j == std::string::npos)
+				return false;
+			i = j + 3;
+			continue;
+		}
+		if (s.compare(i, 9, "<![CDATA[") == 0) {
+			size_t j = s.find("]]>", i + 9);
+			if (j == std::string::npos)
+				return false;
+			if (stack.size() > 1)
+				stack.back()->text += s.substr(i + 9, j - i - 9);
+			i = j + 3;
+			continue;
+		}
+		if (s.compare(i, 2, "<?") == 0) {
+			size_t j = s.find("?>", i + 2);
+			if (j == std::string::npos)
+				return false;
+			i = j + 2;
+			continue;
+		}
+		if (s.compare(i, 2, "<!") == 0) { // DOCTYPE etc.
+			size_t j = s.find('>', i);
+			if (j == std::string::npos)
+				return false;
+			i = j + 1;
+			continue;
+		}
+		if (i + 1 < n && s[i + 1] == '/') {
+			size_t j = s.find('>', i);
+			if (j == std::string::npos || stack.size() <= 1)
+				return false;
+			stack.pop_back();
+			i = j + 1;
+			continue;
+		}
+
+		// start tag
+		i++;
+		XNode node;
+		while (i < n && !std::isspace((unsigned char)s[i]) && s[i] != '/' && s[i] != '>')
+			node.name += s[i++];
+		bool selfclose = false, closed = false;
+		while (i < n && !closed) {
+			while (i < n && std::isspace((unsigned char)s[i]))
+				i++;
+			if (i >= n)
+				return false;
+			if (s[i] == '>') {
+				i++;
+				closed = true;
+			} else if (s[i] == '/') {
+				selfclose = true;
+				i++;
+			} else {
+				std::string an, av;
+				while (i < n && s[i] != '=' && s[i] != '>' && s[i] != '/' &&
+				       !std::isspace((unsigned char)s[i]))
+					an += s[i++];
+				while (i < n && std::isspace((unsigned char)s[i]))
+					i++;
+				if (i < n && s[i] == '=') {
+					i++;
+					while (i < n && std::isspace((unsigned char)s[i]))
+						i++;
+					if (i < n && (s[i] == '"' || s[i] == '\'')) {
+						char q = s[i++];
+						size_t j = s.find(q, i);
+						if (j == std::string::npos)
+							return false;
+						av = xml_decode(s.substr(i, j - i));
+						i = j + 1;
+					}
+				}
+				if (!an.empty())
+					node.attrs.emplace_back(an, av);
+			}
+		}
+		if (!closed)
+			return false;
+		stack.back()->kids.push_back(std::move(node));
+		if (!selfclose)
+			stack.push_back(&stack.back()->kids.back());
+	}
+
+	if (doc.kids.empty())
+		return false;
+	root = std::move(doc.kids[0]);
+	return true;
+}
+
+// Friendly names for common StatCrew attributes. Anything not listed keeps
+// its raw attribute name, so nothing is ever hidden.
+static const char *friendly(const std::string &a)
+{
+	static const std::unordered_map<std::string, const char *> m = {
+		{"tp", "Points"},        {"pts", "Points"},       {"score", "Score"},
+		{"fgm", "FG Made"},      {"fga", "FG Att"},       {"fg3m", "3PT Made"},
+		{"fg3a", "3PT Att"},     {"ftm", "FT Made"},      {"fta", "FT Att"},
+		{"treb", "Rebounds"},    {"oreb", "Off Rebounds"}, {"dreb", "Def Rebounds"},
+		{"ast", "Assists"},      {"a", "Assists"},        {"to", "Turnovers"},
+		{"stl", "Steals"},       {"blk", "Blocks"},       {"pf", "Fouls"},
+		{"min", "Minutes"},      {"uni", "Number"},       {"name", "Name"},
+		{"clock", "Clock"},      {"period", "Period"},    {"kills", "Kills"},
+		{"errs", "Errors"},      {"digs", "Digs"},        {"g", "Goals"},
+		{"sh", "Shots"},         {"sog", "Shots On Goal"}, {"sv", "Saves"},
+		{"fgm3", "3PT Made"},    {"fga3", "3PT Att"},     {"fgpct", "FG %"},
+		{"fg3pct", "3PT %"},     {"ftpct", "FT %"},       {"tf", "Technical Fouls"},
+		{"dq", "Disqualified"},  {"oncourt", "On Court"}, {"pos", "Position"},
+		{"class", "Class"},      {"gp", "Games Played"},  {"gs", "Games Started"},
+		{"prd", "Period"},       {"pts_paint", "Points In Paint"}, {"pts_to", "Points Off TO"},
+		{"pts_fastb", "Fast Break Points"}, {"pts_bench", "Bench Points"},
+		{"pts_ch2", "2nd Chance Points"},   {"running", "Clock Running"},
+	};
+	auto it = m.find(a);
+	return it == m.end() ? nullptr : it->second;
+}
+
+static std::string xattr(const XNode &n, const char *name)
+{
+	for (const auto &a : n.attrs)
+		if (a.first == name)
+			return a.second;
+	return "";
+}
+
+static void flatten_xml(const XNode &nd, const std::string &key, const std::string &label,
+			std::vector<Entry> &out)
+{
+	for (const auto &a : nd.attrs) {
+		if (out.size() >= kMaxEntries)
+			return;
+		const char *f = friendly(a.first);
+		out.push_back({join(key, "@" + a.first, "/"), join(label, f ? f : a.first, " "), a.second});
+	}
+
+	if (nd.kids.empty()) {
+		std::string t = trim(nd.text);
+		if (!t.empty())
+			out.push_back({join(key, "#text", "/"), join(label, "Value", " "), t});
+	}
+
+	std::unordered_map<std::string, int> total, seen;
+	for (const auto &k : nd.kids)
+		total[k.name]++;
+
+	// "In-Game Player N" = players flagged oncourt="Y", in roster order
+	if (nd.name == "team") {
+		int n = 0;
+		for (const auto &k : nd.kids) {
+			if (k.name != "player" || xattr(k, "oncourt") != "Y")
+				continue;
+			n++;
+			std::string lab = "In-Game Player " + std::to_string(n);
+			std::string pn = xattr(k, "name");
+			if (!pn.empty())
+				lab += " (" + pn + ")";
+			flatten_xml(k, join(key, "ingame[" + std::to_string(n) + "]", "/"), join(label, lab, " "), out);
+		}
+	}
+
+	for (const auto &k : nd.kids) {
+		if (k.name == "plays") // play-by-play: hundreds of rows, skipped
+			continue;
+		int idx = ++seen[k.name];
+		std::string seg = k.name, lab = capitalize(k.name);
+
+		if (k.name == "team" && (xattr(k, "vh") == "H" || xattr(k, "vh") == "V")) {
+			bool home = xattr(k, "vh") == "H";
+			seg = home ? "team[H]" : "team[V]";
+			lab = home ? "Home" : "Visitor";
+		} else if (total[k.name] > 1) {
+			seg = k.name + "[" + std::to_string(idx) + "]";
+			lab += " " + std::to_string(idx);
+		}
+		if (k.name == "stats") // keep labels short: "Home In-Game Player 1 (X) Points"
+			lab = "";
+		if ((k.name == "statsbyprd" || k.name == "lineprd") && !xattr(k, "prd").empty())
+			lab = "Period " + xattr(k, "prd");
+		if (k.name == "player") {
+			std::string pn = xattr(k, "name");
+			if (!pn.empty())
+				lab += " (" + pn + ")";
+		}
+		flatten_xml(k, join(key, seg, "/"), join(label, lab, " "), out);
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Load a source file into entries                                     */
+/* ------------------------------------------------------------------ */
+
+// Player name format (set in Tools menu): 0 "Last, First" (as in file),
+// 1 "First Last", 2 "F. Last", 3 "Last"
+static std::atomic<int> g_name_fmt{0};
+
+static std::string format_name(const std::string &raw, int fmt)
+{
+	if (fmt <= 0 || fmt > 3)
+		return raw;
+	size_t c = raw.find(',');
+	if (c == std::string::npos)
+		return raw; // no comma: not a "Last, First" name, leave alone
+	std::string last = trim(raw.substr(0, c));
+	std::string first = trim(raw.substr(c + 1));
+	switch (fmt) {
+	case 1:
+		return first.empty() ? last : first + " " + last;
+	case 2: {
+		if (first.empty())
+			return last;
+		size_t n = 1; // first UTF-8 character
+		while (n < first.size() && ((unsigned char)first[n] & 0xC0) == 0x80)
+			n++;
+		return first.substr(0, n) + ". " + last;
+	}
+	default:
+		return last;
+	}
+}
+
+static void apply_name_format(std::vector<Entry> &es)
+{
+	int fmt = g_name_fmt.load();
+	if (fmt <= 0)
+		return;
+	for (auto &e : es) {
+		bool is_name = e.key.size() > 6 && e.key.compare(e.key.size() - 6, 6, "/@name") == 0;
+		bool is_player = e.key.find("/player[") != std::string::npos || e.key.find("/ingame[") != std::string::npos;
+		if (is_name && is_player)
+			e.value = format_name(e.value, fmt);
+	}
+}
+
+static bool load_entries(const std::string &folder, const std::string &srcid, std::vector<Entry> &out)
+{
+	out.clear();
+	const SrcDef *sd = find_src(srcid);
+	if (!sd || folder.empty())
+		return false;
+
+	std::string data;
+	if (!read_file(fs::u8path(folder) / sd->file, data) || data.empty())
+		return false;
+
+	if (std::string(sd->file).find(".json") != std::string::npos) {
+		obs_data_t *j = obs_data_create_from_json(data.c_str());
+		if (!j)
+			return false;
+		flatten_json(j, "", "", out);
+		obs_data_release(j);
+
+		if (srcid == "fl") {
+			// FinishLynx supports up to 10 lanes: always offer Slot1..Slot10,
+			// even when the current file has fewer (they read as blank).
+			static const char *fields[] = {"Place", "Lane", "ID", "Name", "Team", "Time",
+						       "DeltaTime", "CumSplitTime", "LastSplitTime", "LapsToGo",
+						       "License", "ReacTime", "Speed", "Pace", "BestSplit"};
+			std::unordered_set<std::string> have;
+			for (const auto &e : out)
+				have.insert(e.key);
+			for (int i = 1; i <= 10; i++) {
+				for (const char *f : fields) {
+					std::string k = "Slot" + std::to_string(i) + f;
+					if (have.count(k))
+						continue;
+					out.push_back({k, json_friendly_label(k) + " (" + k + ")", ""});
+				}
+			}
+		}
+		return true;
+	}
+
+	XNode root;
+	if (!xml_parse(data, root))
+		return false;
+	flatten_xml(root, "", "", out);
+	apply_name_format(out);
+	return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Global settings: data folder (set from Tools menu)                  */
+/* ------------------------------------------------------------------ */
+
+static std::mutex g_mx;
+static std::string g_folder;
+static std::atomic<uint64_t> g_gen{1}; // bumps whenever the folder changes
+
+static std::string get_folder()
+{
+	std::lock_guard<std::mutex> l(g_mx);
+	return g_folder;
+}
+
+static void save_config()
+{
+	char *dir = obs_module_config_path("");
+	if (dir) {
+		os_mkdirs(dir);
+		bfree(dir);
+	}
+	char *path = obs_module_config_path("config.json");
+	if (!path)
+		return;
+	obs_data_t *d = obs_data_create();
+	obs_data_set_string(d, "folder", get_folder().c_str());
+	obs_data_set_int(d, "name_format", g_name_fmt.load());
+	obs_data_save_json_safe(d, path, "tmp", "bak");
+	obs_data_release(d);
+	bfree(path);
+}
+
+static void load_config()
+{
+	char *path = obs_module_config_path("config.json");
+	if (!path)
+		return;
+	obs_data_t *d = obs_data_create_from_json_file(path);
+	if (d) {
+		std::lock_guard<std::mutex> l(g_mx);
+		g_folder = obs_data_get_string(d, "folder");
+		long long nf = obs_data_get_int(d, "name_format");
+		g_name_fmt = (nf >= 0 && nf <= 3) ? (int)nf : 0;
+		obs_data_release(d);
+	}
+	bfree(path);
+}
+
+static void set_folder(const std::string &f)
+{
+	{
+		std::lock_guard<std::mutex> l(g_mx);
+		g_folder = f;
+	}
+	g_gen++;
+	save_config();
+}
+
+static void set_name_format(int fmt)
+{
+	g_name_fmt = fmt;
+	g_gen++; // forces every source to re-read with the new format
+	save_config();
+}
+
+static void open_settings_cb(void *)
+{
+	QWidget *parent = (QWidget *)obs_frontend_get_main_window();
+	QDialog dlg(parent);
+	dlg.setWindowTitle("AGI Scoreboard Interface");
+	dlg.setMinimumWidth(560);
+
+	auto *form = new QFormLayout(&dlg);
+
+	auto *folderEdit = new QLineEdit(QString::fromUtf8(get_folder().c_str()), &dlg);
+	auto *browse = new QPushButton("Browse...", &dlg);
+	auto *row = new QHBoxLayout();
+	row->addWidget(folderEdit, 1);
+	row->addWidget(browse);
+	form->addRow("Data folder:", row);
+
+	auto *note = new QLabel("Looks for scoreboard.json, bbgame.xml, sogame.xml, vbgame.xml, fbgame.xml, "
+				"hkgame.xml, results.json and stats.json in this folder.",
+				&dlg);
+	note->setWordWrap(true);
+	form->addRow(note);
+
+	auto *fmt = new QComboBox(&dlg);
+	fmt->addItems(QStringList() << "Lastname, Firstname   (Murphy, Carson)  - as in the file"
+				    << "Firstname Lastname   (Carson Murphy)"
+				    << "F. Lastname   (C. Murphy)"
+				    << "Lastname   (Murphy)");
+	fmt->setCurrentIndex(g_name_fmt.load());
+	form->addRow("StatCrew player names:", fmt);
+
+	auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+	form->addRow(buttons);
+
+	QObject::connect(browse, &QPushButton::clicked, &dlg, [&]() {
+		QString d = QFileDialog::getExistingDirectory(&dlg, "Select the data folder", folderEdit->text());
+		if (!d.isEmpty())
+			folderEdit->setText(QDir::toNativeSeparators(d));
+	});
+	QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+	QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+
+	if (dlg.exec() != QDialog::Accepted)
+		return;
+
+	std::string folder = folderEdit->text().trimmed().toUtf8().constData();
+	int f = fmt->currentIndex();
+	if (f != g_name_fmt.load())
+		set_name_format(f);
+	if (folder != get_folder())
+		set_folder(folder);
+}
+
+/* ------------------------------------------------------------------ */
+/* Shared file cache: each data file is checked at most once per frame */
+/* no matter how many sources use it.                                  */
+/* ------------------------------------------------------------------ */
+
+static const int kNumSources = (int)(sizeof(kSources) / sizeof(kSources[0]));
+
+static int src_index(const std::string &id)
+{
+	for (int i = 0; i < kNumSources; i++)
+		if (id == kSources[i].id)
+			return i;
+	return -1;
+}
+
+struct FileCache {
+	fs::file_time_type mtime;
+	uintmax_t size = 0;
+	bool have_stamp = false;
+	bool ok = false;
+	uint64_t version = 0;
+	uint64_t folder_gen = 0;
+	uint64_t last_check = 0;
+	std::unordered_map<std::string, std::string> values;
+};
+
+static std::mutex g_cache_mx;
+static FileCache g_cache[16];
+
+// Re-checks the file if needed and returns the cache version. The version
+// changes only when the contents (or availability) changed.
+static uint64_t cache_update(int idx)
+{
+	std::lock_guard<std::mutex> l(g_cache_mx);
+	FileCache &c = g_cache[idx];
+
+	uint64_t gen = g_gen.load();
+	uint64_t now = os_gettime_ns();
+	bool gen_changed = gen != c.folder_gen;
+	if (!gen_changed && now - c.last_check < 2000000ULL) // at most once per ~2 ms
+		return c.version;
+	c.last_check = now;
+
+	std::string folder = get_folder();
+	std::error_code ec1, ec2;
+	fs::path p = fs::u8path(folder) / kSources[idx].file;
+	auto mt = fs::last_write_time(p, ec1);
+	auto sz = fs::file_size(p, ec2);
+
+	if (folder.empty() || ec1 || ec2) {
+		if (c.ok || gen_changed) {
+			c.ok = false;
+			c.values.clear();
+			c.version++;
+		}
+		c.have_stamp = false;
+		c.folder_gen = gen;
+		return c.version;
+	}
+
+	if (!gen_changed && c.have_stamp && mt == c.mtime && sz == c.size)
+		return c.version;
+
+	std::vector<Entry> es;
+	if (load_entries(folder, kSources[idx].id, es)) {
+		c.values.clear();
+		for (auto &e : es)
+			c.values.emplace(e.key, std::move(e.value));
+		c.mtime = mt;
+		c.size = sz;
+		c.have_stamp = true;
+		c.ok = true;
+		c.folder_gen = gen;
+		c.version++;
+	} else {
+		// unreadable or half-written: retry on the very next check
+		c.have_stamp = false;
+		if (gen_changed) {
+			c.ok = false;
+			c.values.clear();
+			c.folder_gen = gen;
+			c.version++;
+		}
+	}
+	return c.version;
+}
+
+static bool cache_lookup(int idx, const std::string &key, std::string &out)
+{
+	std::lock_guard<std::mutex> l(g_cache_mx);
+	auto &c = g_cache[idx];
+	if (!c.ok)
+		return false;
+	auto it = c.values.find(key);
+	if (it == c.values.end())
+		return false;
+	out = it->second;
+	return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Source implementation                                               */
+/* ------------------------------------------------------------------ */
+
+struct st_data {
+	obs_source_t *self = nullptr;
+	obs_source_t *inner = nullptr;
+	obs_data_t *inner_settings = nullptr;
+	const char *inner_id = nullptr;
+
+	std::string src, key, prefix, suffix, fallback;
+	bool upper = false;
+	bool trim_ws = true;
+
+	int seen_idx = -1;
+	uint64_t seen_ver = 0;
+	std::string shown;
+};
+
+static const char *find_text_id()
+{
+	static const char *cands[] = {"text_gdiplus_v3", "text_gdiplus_v2", "text_gdiplus",
+				      "text_ft2_source_v2", "text_ft2_source"};
+	for (const char *c : cands) {
+		const char *id;
+		for (size_t i = 0; obs_enum_source_types(i, &id); i++)
+			if (!strcmp(id, c))
+				return c;
+	}
+	return nullptr;
+}
+
+static void push_text(st_data *d, const std::string &txt)
+{
+	if (!d->inner || !d->inner_settings)
+		return;
+	obs_data_set_string(d->inner_settings, "text", txt.c_str());
+	obs_source_update(d->inner, d->inner_settings);
+	d->shown = txt;
+}
+
+static void refresh(st_data *d, bool force)
+{
+	std::string value;
+	bool got = false;
+
+	int idx = src_index(d->src);
+	if (idx >= 0 && !d->key.empty()) {
+		uint64_t ver = cache_update(idx);
+		if (!force && idx == d->seen_idx && ver == d->seen_ver)
+			return; // nothing changed since last frame
+		d->seen_idx = idx;
+		d->seen_ver = ver;
+		got = cache_lookup(idx, d->key, value);
+	}
+
+	if (got && d->trim_ws)
+		value = trim(value);
+	if (got && value.empty())
+		got = false; // blank value: show the fallback instead of prefix/suffix only
+	if (!got)
+		value = d->fallback;
+	else if (d->upper)
+		for (auto &c : value)
+			c = (char)std::toupper((unsigned char)c);
+
+	std::string txt = got ? d->prefix + value + d->suffix : value;
+	if (force || txt != d->shown)
+		push_text(d, txt);
+}
+
+static const char *st_get_name(void *)
+{
+	return "Scoreboard / StatCrew Text";
+}
+
+static void st_update(void *data, obs_data_t *s)
+{
+	auto *d = (st_data *)data;
+	d->src = obs_data_get_string(s, "source");
+	d->key = obs_data_get_string(s, "element");
+	d->prefix = obs_data_get_string(s, "prefix");
+	d->suffix = obs_data_get_string(s, "suffix");
+	d->fallback = obs_data_get_string(s, "fallback");
+	d->upper = obs_data_get_bool(s, "upper");
+	d->trim_ws = obs_data_get_bool(s, "trim");
+
+	if (d->inner_settings)
+		obs_data_release(d->inner_settings);
+	d->inner_settings = obs_data_create();
+	obs_data_apply(d->inner_settings, s);
+
+	d->seen_idx = -1;
+	refresh(d, true);
+}
+
+static void *st_create(obs_data_t *settings, obs_source_t *source)
+{
+	auto *d = new st_data();
+	d->self = source;
+	d->inner_id = find_text_id();
+	if (d->inner_id)
+		d->inner = obs_source_create_private(d->inner_id, "scoreboard_text_inner", nullptr);
+	else
+		blog(LOG_ERROR, "[scoreboard-text] no text source type found (text_gdiplus / text_ft2)");
+	st_update(d, settings);
+	return d;
+}
+
+static void st_destroy(void *data)
+{
+	auto *d = (st_data *)data;
+	if (d->inner)
+		obs_source_release(d->inner);
+	if (d->inner_settings)
+		obs_data_release(d->inner_settings);
+	delete d;
+}
+
+static void st_defaults(obs_data_t *s)
+{
+	if (const char *id = find_text_id()) {
+		obs_data_t *dd = obs_get_source_defaults(id);
+		if (dd) {
+			obs_data_apply(s, dd);
+			obs_data_release(dd);
+		}
+	}
+	obs_data_set_default_string(s, "source", "scoreboard");
+	obs_data_set_default_bool(s, "trim", true);
+	obs_data_set_default_string(s, "fallback", "");
+}
+
+/* ---- properties ---- */
+
+static void populate(obs_properties_t *props, obs_data_t *s)
+{
+	obs_property_t *lp = obs_properties_get(props, "element");
+	if (!lp)
+		return;
+	obs_property_list_clear(lp);
+
+	std::string folder = get_folder();
+	std::string src = obs_data_get_string(s, "source");
+	std::string cur = obs_data_get_string(s, "element");
+	std::string filt = lower(obs_data_get_string(s, "filter"));
+
+	std::vector<Entry> es;
+	bool ok = load_entries(folder, src, es);
+	bool have_cur = false;
+
+	for (const auto &e : es) {
+		bool is_cur = (e.key == cur);
+		if (!filt.empty() && !is_cur && lower(e.label).find(filt) == std::string::npos)
+			continue;
+		std::string v = e.value;
+		for (auto &c : v)
+			if (c == '\n' || c == '\r')
+				c = '|';
+		if (v.size() > 24)
+			v = v.substr(0, 24) + "...";
+		std::string name = e.label + "   [" + v + "]";
+		obs_property_list_add_string(lp, name.c_str(), e.key.c_str());
+		if (is_cur)
+			have_cur = true;
+	}
+
+	if (!cur.empty() && !have_cur) {
+		std::string name = "(not in file) " + cur;
+		obs_property_list_insert_string(lp, 0, name.c_str(), cur.c_str());
+	}
+	if (!ok) {
+		const SrcDef *sd = find_src(src);
+		std::string name = folder.empty()
+					   ? std::string("(no data folder set - Tools > AGI Scoreboard Interface)")
+					   : std::string("(can't read ") + (sd ? sd->file : "file") + " in the data folder)";
+		obs_property_list_insert_string(lp, 0, name.c_str(), "");
+	}
+}
+
+static bool on_changed(obs_properties_t *props, obs_property_t *, obs_data_t *s)
+{
+	populate(props, s);
+	return true;
+}
+
+static bool on_refresh_clicked(obs_properties_t *props, obs_property_t *, void *priv)
+{
+	auto *d = (st_data *)priv;
+	obs_data_t *s = obs_source_get_settings(d->self);
+	populate(props, s);
+	obs_data_release(s);
+	return true;
+}
+
+static obs_properties_t *st_properties(void *data)
+{
+	auto *d = (st_data *)data;
+	obs_properties_t *p = obs_properties_create();
+
+	std::string f = get_folder();
+	std::string info = f.empty() ? "Data folder: NOT SET. Choose it in the OBS Tools menu > AGI Scoreboard Interface"
+				     : "Data folder (change in Tools menu): " + f;
+	obs_properties_add_text(p, "folderinfo", info.c_str(), OBS_TEXT_INFO);
+
+	obs_property_t *ps = obs_properties_add_list(p, "source", "Source", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	for (const auto &s : kSources)
+		obs_property_list_add_string(ps, s.label, s.id);
+	obs_property_set_modified_callback(ps, on_changed);
+
+	obs_property_t *pfl = obs_properties_add_text(p, "filter", "Filter Elements", OBS_TEXT_DEFAULT);
+	obs_property_set_long_description(pfl, "Type part of a name (e.g. 'home in-game player 1') to shorten the Element list");
+	obs_property_set_modified_callback(pfl, on_changed);
+
+	obs_properties_add_list(p, "element", "Element", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	obs_properties_add_button2(p, "refresh", "Reload Element List", on_refresh_clicked, d);
+
+	obs_properties_add_text(p, "prefix", "Text Before", OBS_TEXT_DEFAULT);
+	obs_properties_add_text(p, "suffix", "Text After", OBS_TEXT_DEFAULT);
+	obs_properties_add_text(p, "fallback", "Text If Unavailable", OBS_TEXT_DEFAULT);
+	obs_properties_add_bool(p, "trim", "Trim Spaces Around Value");
+	obs_properties_add_bool(p, "upper", "Force Uppercase");
+
+	if (d->inner) {
+		obs_properties_t *ip = obs_source_properties(d->inner);
+		if (ip) {
+			static const char *drop[] = {"text", "text_file", "from_file", "read_from_file", "file"};
+			for (const char *n : drop)
+				obs_properties_remove_by_name(ip, n);
+			obs_properties_add_group(p, "appearance", "Text Appearance", OBS_GROUP_NORMAL, ip);
+		}
+	}
+
+	obs_data_t *s = obs_source_get_settings(d->self);
+	populate(p, s);
+	obs_data_release(s);
+	return p;
+}
+
+/* ---- runtime ---- */
+
+// Runs every video frame, so changes show up within one frame.
+static void st_tick(void *data, float)
+{
+	refresh((st_data *)data, false);
+}
+
+static void st_render(void *data, gs_effect_t *)
+{
+	auto *d = (st_data *)data;
+	if (d->inner)
+		obs_source_video_render(d->inner);
+}
+
+static uint32_t st_width(void *data)
+{
+	auto *d = (st_data *)data;
+	return d->inner ? obs_source_get_width(d->inner) : 0;
+}
+
+static uint32_t st_height(void *data)
+{
+	auto *d = (st_data *)data;
+	return d->inner ? obs_source_get_height(d->inner) : 0;
+}
+
+static void st_show(void *data)
+{
+	auto *d = (st_data *)data;
+	if (d->inner)
+		obs_source_inc_showing(d->inner);
+}
+
+static void st_hide(void *data)
+{
+	auto *d = (st_data *)data;
+	if (d->inner)
+		obs_source_dec_showing(d->inner);
+}
+
+static void st_activate(void *data)
+{
+	auto *d = (st_data *)data;
+	if (d->inner)
+		obs_source_inc_active(d->inner);
+}
+
+static void st_deactivate(void *data)
+{
+	auto *d = (st_data *)data;
+	if (d->inner)
+		obs_source_dec_active(d->inner);
+}
+
+static obs_source_info st_info = {};
+
+bool obs_module_load(void)
+{
+	load_config();
+
+	st_info.id = "scoreboard_text";
+	st_info.type = OBS_SOURCE_TYPE_INPUT;
+	st_info.output_flags = OBS_SOURCE_VIDEO;
+	st_info.icon_type = OBS_ICON_TYPE_TEXT;
+	st_info.get_name = st_get_name;
+	st_info.create = st_create;
+	st_info.destroy = st_destroy;
+	st_info.update = st_update;
+	st_info.get_defaults = st_defaults;
+	st_info.get_properties = st_properties;
+	st_info.video_tick = st_tick;
+	st_info.video_render = st_render;
+	st_info.get_width = st_width;
+	st_info.get_height = st_height;
+	st_info.show = st_show;
+	st_info.hide = st_hide;
+	st_info.activate = st_activate;
+	st_info.deactivate = st_deactivate;
+	obs_register_source(&st_info);
+
+	obs_frontend_add_tools_menu_item("AGI Scoreboard Interface", open_settings_cb, nullptr);
+	return true;
+}
+
+const char *obs_module_description(void)
+{
+	return "Text source driven by scoreboard.json and StatCrew XML files";
+}
