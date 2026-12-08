@@ -34,7 +34,11 @@
 #include <QWidget>
 
 #include <atomic>
+#include <chrono>
+#include <functional>
+#include <memory>
 #include <mutex>
+#include <thread>
 
 #include <algorithm>
 #include <cctype>
@@ -770,7 +774,7 @@ static void open_settings_cb(void *)
 	form->addRow("Data folder:", row);
 
 	auto *note = new QLabel("Looks for scoreboard.json, bbgame.xml, sogame.xml, vbgame.xml, fbgame.xml, "
-				"hkgame.xml, results.json and stats.json in this folder.",
+				"hkgame.xml, results.json, stats.json and abbreviations.json in this folder.",
 				&dlg);
 	note->setWordWrap(true);
 	form->addRow(note);
@@ -806,8 +810,9 @@ static void open_settings_cb(void *)
 }
 
 /* ------------------------------------------------------------------ */
-/* Shared file cache: each data file is checked at most once per frame */
-/* no matter how many sources use it.                                  */
+/* Shared file cache. A background thread watches the data files,      */
+/* parses them when they change and publishes a ready-to-read          */
+/* snapshot, so the video thread never touches the disk or a parser.   */
 /* ------------------------------------------------------------------ */
 
 static const int kNumSources = (int)(sizeof(kSources) / sizeof(kSources[0]));
@@ -820,88 +825,178 @@ static int src_index(const std::string &id)
 	return -1;
 }
 
+static std::string upper_ascii(std::string s)
+{
+	for (auto &c : s)
+		c = (char)std::toupper((unsigned char)c);
+	return s;
+}
+
+typedef std::unordered_map<std::string, std::string> ValueMap;
+
 struct FileCache {
-	fs::file_time_type mtime;
-	uintmax_t size = 0;
-	bool have_stamp = false;
+	// guarded by g_cache_mx
+	std::shared_ptr<const ValueMap> values;
 	bool ok = false;
 	uint64_t version = 0;
 	uint64_t folder_gen = 0;
-	uint64_t last_check = 0;
-	std::unordered_map<std::string, std::string> values;
+	// set by users of the cache, read by the worker (only watched files are polled)
+	std::atomic<uint64_t> last_used{0};
+	// worker thread only
+	fs::file_time_type mtime;
+	uintmax_t size = 0;
+	bool have_stamp = false;
 };
 
 static std::mutex g_cache_mx;
 static FileCache g_cache[16];
+static FileCache g_abbr; // abbreviations.json: {"BER":"Berea","HAR":"Harnagy"}
 
-// Re-checks the file if needed and returns the cache version. The version
-// changes only when the contents (or availability) changed.
-static uint64_t cache_update(int idx)
+typedef std::function<bool(const std::string &, ValueMap &)> LoadFn;
+
+static void check_file(FileCache &c, const char *file, const LoadFn &load)
 {
-	std::lock_guard<std::mutex> l(g_cache_mx);
-	FileCache &c = g_cache[idx];
-
 	uint64_t gen = g_gen.load();
-	uint64_t now = os_gettime_ns();
-	bool gen_changed = gen != c.folder_gen;
-	if (!gen_changed && now - c.last_check < 2000000ULL) // at most once per ~2 ms
-		return c.version;
-	c.last_check = now;
-
 	std::string folder = get_folder();
+	bool gen_changed;
+	{
+		std::lock_guard<std::mutex> l(g_cache_mx);
+		gen_changed = gen != c.folder_gen;
+	}
+
 	std::error_code ec1, ec2;
-	fs::path p = fs::u8path(folder) / kSources[idx].file;
+	fs::path p = fs::u8path(folder) / file;
 	auto mt = fs::last_write_time(p, ec1);
 	auto sz = fs::file_size(p, ec2);
 
 	if (folder.empty() || ec1 || ec2) {
+		std::lock_guard<std::mutex> l(g_cache_mx);
 		if (c.ok || gen_changed) {
 			c.ok = false;
-			c.values.clear();
+			c.values.reset();
 			c.version++;
 		}
-		c.have_stamp = false;
 		c.folder_gen = gen;
-		return c.version;
+		c.have_stamp = false;
+		return;
 	}
 
 	if (!gen_changed && c.have_stamp && mt == c.mtime && sz == c.size)
-		return c.version;
+		return; // unchanged
 
-	std::vector<Entry> es;
-	if (load_entries(folder, kSources[idx].id, es)) {
-		c.values.clear();
-		for (auto &e : es)
-			c.values.emplace(e.key, std::move(e.value));
+	auto m = std::make_shared<ValueMap>();
+	if (load(folder, *m)) {
 		c.mtime = mt;
 		c.size = sz;
 		c.have_stamp = true;
+		std::lock_guard<std::mutex> l(g_cache_mx);
+		c.values = std::move(m);
 		c.ok = true;
-		c.folder_gen = gen;
 		c.version++;
+		c.folder_gen = gen;
 	} else {
-		// unreadable or half-written: retry on the very next check
+		// unreadable or half-written: retry on the next pass
 		c.have_stamp = false;
 		if (gen_changed) {
+			std::lock_guard<std::mutex> l(g_cache_mx);
 			c.ok = false;
-			c.values.clear();
-			c.folder_gen = gen;
+			c.values.reset();
 			c.version++;
+			c.folder_gen = gen;
 		}
 	}
-	return c.version;
+}
+
+static bool load_abbr(const std::string &folder, ValueMap &m)
+{
+	std::string data;
+	if (!read_file(fs::u8path(folder) / "abbreviations.json", data) || data.empty())
+		return false;
+	obs_data_t *j = obs_data_create_from_json(data.c_str());
+	if (!j)
+		return false;
+	for (obs_data_item_t *it = obs_data_first(j); it; obs_data_item_next(&it)) {
+		if (obs_data_item_gettype(it) != OBS_DATA_STRING)
+			continue;
+		const char *k = obs_data_item_get_name(it);
+		if (k && *k)
+			m[upper_ascii(trim(k))] = trim(obs_data_item_get_string(it));
+	}
+	obs_data_release(j);
+	return true;
+}
+
+static std::atomic<bool> g_stop{false};
+static std::thread g_worker;
+
+static bool recently_used(const FileCache &c, uint64_t now)
+{
+	uint64_t u = c.last_used.load();
+	return u != 0 && (int64_t)(now - u) < 3000000000LL; // watched while used in the last 3 s
+}
+
+static void worker_main()
+{
+	std::vector<LoadFn> loaders;
+	for (int i = 0; i < kNumSources; i++) {
+		loaders.push_back([i](const std::string &folder, ValueMap &m) {
+			std::vector<Entry> es;
+			if (!load_entries(folder, kSources[i].id, es))
+				return false;
+			m.reserve(es.size());
+			for (auto &e : es)
+				m.emplace(std::move(e.key), std::move(e.value));
+			return true;
+		});
+	}
+
+	while (!g_stop.load()) {
+		uint64_t now = os_gettime_ns();
+		for (int i = 0; i < kNumSources; i++)
+			if (recently_used(g_cache[i], now))
+				check_file(g_cache[i], kSources[i].file, loaders[i]);
+		if (recently_used(g_abbr, now))
+			check_file(g_abbr, "abbreviations.json", load_abbr);
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+}
+
+static uint64_t cache_version(int idx)
+{
+	g_cache[idx].last_used = os_gettime_ns();
+	std::lock_guard<std::mutex> l(g_cache_mx);
+	return g_cache[idx].version;
 }
 
 static bool cache_lookup(int idx, const std::string &key, std::string &out)
 {
 	std::lock_guard<std::mutex> l(g_cache_mx);
 	auto &c = g_cache[idx];
-	if (!c.ok)
+	if (!c.ok || !c.values)
 		return false;
-	auto it = c.values.find(key);
-	if (it == c.values.end())
+	auto it = c.values->find(key);
+	if (it == c.values->end())
 		return false;
 	out = it->second;
+	return true;
+}
+
+static uint64_t abbr_version()
+{
+	g_abbr.last_used = os_gettime_ns();
+	std::lock_guard<std::mutex> l(g_cache_mx);
+	return g_abbr.version;
+}
+
+static bool abbr_lookup(const std::string &abbr, std::string &name)
+{
+	std::lock_guard<std::mutex> l(g_cache_mx);
+	if (!g_abbr.ok || !g_abbr.values)
+		return false;
+	auto it = g_abbr.values->find(upper_ascii(abbr));
+	if (it == g_abbr.values->end() || it->second.empty())
+		return false;
+	name = it->second;
 	return true;
 }
 
@@ -1064,8 +1159,11 @@ struct st_data {
 	Cfg cfg;
 	int seen_idx = -1;
 	uint64_t seen_ver = 0;
+	uint64_t seen_abbr = 0;
+	int waited = 0; // frames this source has been held back by the update budget
 	std::string shown;
 	bool primed = false;
+	bool pushed_once = false;
 	bool pending = false;
 	std::string pending_text;
 	Trans tr;
@@ -1113,6 +1211,7 @@ static void push_value(st_data *d, const std::string &v)
 {
 	if (!d->inner)
 		return;
+	d->pushed_once = true;
 	if (d->is_image) {
 		obs_data_t *s = obs_data_create();
 		obs_data_set_string(s, "file", v.c_str());
@@ -1127,23 +1226,60 @@ static void push_value(st_data *d, const std::string &v)
 	d->shown = v;
 }
 
+// Total time per frame that sources may spend re-rendering their content.
+// Anything beyond it waits for the next frame (at most a few frames), so many
+// changing elements spread out smoothly instead of stalling a single frame.
+static const uint64_t kBudgetNs = 3000000;
+static uint64_t g_budget_frame = 0;
+static uint64_t g_budget_used = 0;
+
+static bool budget_ok(const st_data *d)
+{
+	uint64_t f = obs_get_video_frame_time();
+	if (f != g_budget_frame) {
+		g_budget_frame = f;
+		g_budget_used = 0;
+	}
+	return g_budget_used < kBudgetNs || d->waited >= 4;
+}
+
+static void budget_spend(uint64_t ns)
+{
+	g_budget_used += ns;
+}
+
+// Relay team values look like "HAR A" .. "HAR D": returns "HAR".
+static std::string relay_team(const std::string &value)
+{
+	std::string v = trim(value);
+	if (v.size() < 3)
+		return "";
+	char letter = (char)std::toupper((unsigned char)v.back());
+	char sep = v[v.size() - 2];
+	if ((sep == ' ' || sep == '\t') && letter >= 'A' && letter <= 'D')
+		return trim(v.substr(0, v.size() - 2));
+	return "";
+}
+
 // Graphics thread only.
 static void refresh(st_data *d, bool force)
 {
 	const Cfg &c = d->cfg;
 	std::string value;
-	bool got = false;
+	bool found = false; // the element exists in the data
+	uint64_t ver = 0, av = 0;
 
 	int idx = src_index(c.src);
-	if (idx >= 0 && !c.key.empty()) {
-		uint64_t ver = cache_update(idx);
-		if (!force && idx == d->seen_idx && ver == d->seen_ver)
+	bool have_idx = idx >= 0 && !c.key.empty();
+	if (have_idx) {
+		ver = cache_version(idx);
+		av = d->is_image ? abbr_version() : 0;
+		if (!force && idx == d->seen_idx && ver == d->seen_ver && av == d->seen_abbr)
 			return; // nothing changed since last frame
-		d->seen_idx = idx;
-		d->seen_ver = ver;
-		got = cache_lookup(idx, c.key, value);
+		found = cache_lookup(idx, c.key, value);
 	}
 
+	bool got = found;
 	if (got && c.trim_ws)
 		value = trim(value);
 	if (got && value.empty())
@@ -1151,8 +1287,23 @@ static void refresh(st_data *d, bool force)
 
 	std::string out;
 	if (d->is_image) {
-		if (got)
-			out = find_image(c.image_folder, value);
+		if (got) {
+			// Relay teams "HAR A".."HAR D": HAR is looked up in abbreviations.json
+			// ("HAR":"Harnagy") -> Harnagy.png, then HAR.png, then the full value.
+			std::vector<std::string> cands;
+			std::string abbr = relay_team(value), name;
+			if (!abbr.empty()) {
+				if (abbr_lookup(abbr, name))
+					cands.push_back(name);
+				cands.push_back(abbr);
+			}
+			cands.push_back(value);
+			for (const auto &cand : cands) {
+				out = find_image(c.image_folder, cand);
+				if (!out.empty())
+					break;
+			}
+		}
 		if (out.empty())
 			out = c.fallback_image;
 	} else if (!got) {
@@ -1164,20 +1315,44 @@ static void refresh(st_data *d, bool force)
 		out = c.prefix + value + c.suffix;
 	}
 
-	// Settings edits, first value, or no transition: switch immediately.
-	if (force || !d->primed || c.transition == TR_NONE) {
+	auto record_seen = [&]() {
+		if (have_idx) {
+			d->seen_idx = idx;
+			d->seen_ver = ver;
+			d->seen_abbr = av;
+		}
+	};
+
+	bool has_target = d->pending || d->pushed_once;
+	const std::string &target = d->pending ? d->pending_text : d->shown;
+	if (!force && has_target && out == target) {
+		d->primed = found;
+		record_seen();
+		return; // same content already showing
+	}
+
+	// Too much re-rendering this frame: try again next frame.
+	if (!force && !budget_ok(d)) {
+		d->waited++;
+		return;
+	}
+	d->waited = 0;
+	record_seen();
+
+	// Settings edits, missing data, first value, or no transition: switch immediately.
+	if (force || !d->primed || !found || c.transition == TR_NONE) {
+		uint64_t t0 = os_gettime_ns();
 		d->pending = false;
 		d->tr.active = false;
 		push_value(d, out);
-		d->primed = true;
+		d->primed = found;
+		budget_spend(os_gettime_ns() - t0);
 		return;
 	}
 
-	const std::string &target = d->pending ? d->pending_text : d->shown;
-	if (out == target)
-		return;
 	d->pending = true;
 	d->pending_text = out;
+	budget_spend(1000000); // a transition costs about a re-render
 }
 
 // Render thread: snapshot the old look, apply the new value, snapshot again.
@@ -1643,6 +1818,8 @@ static void fill_common(obs_source_info &i)
 bool obs_module_load(void)
 {
 	load_config();
+	g_stop = false;
+	g_worker = std::thread(worker_main);
 
 	fill_common(st_info);
 	st_info.id = "scoreboard_text";
@@ -1664,6 +1841,10 @@ bool obs_module_load(void)
 
 void obs_module_unload(void)
 {
+	g_stop = true;
+	if (g_worker.joinable())
+		g_worker.join();
+
 	if (g_mult_effect) {
 		obs_enter_graphics();
 		gs_effect_destroy(g_mult_effect);
