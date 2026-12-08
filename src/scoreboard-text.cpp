@@ -1139,6 +1139,8 @@ struct Cfg {
 	bool trim_ws = true;
 	int transition = TR_NONE;
 	int ms = 400;
+	int halign = 1; // transition layout when old/new sizes differ: 0 left, 1 center, 2 right
+	int valign = 1; // 0 top, 1 middle, 2 bottom
 	uint32_t hl_color = 0xFF00FFFF; // ABGR: opaque yellow
 };
 
@@ -1421,40 +1423,50 @@ static bool render_transition(st_data *d)
 	gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
 
 	const float fh = (float)H, cy = (float)H * 0.5f;
+	// Old and new content can differ in size; place each inside the shared W x H
+	// canvas according to the alignment setting so nothing jumps sideways.
+	const float hf = 0.5f * (float)std::min(std::max(d->cfg.halign, 0), 2);
+	const float vf = 0.5f * (float)std::min(std::max(d->cfg.valign, 0), 2);
+	const float oxo = (float)(W - t.ow) * hf, oyo = (float)(H - t.oh) * vf;
+	const float oxn = (float)(W - t.nw) * hf, oyn = (float)(H - t.nh) * vf;
+
 	switch (d->cfg.transition) {
 	case TR_FADE: {
 		float e = smooth(p);
-		draw_tex(ef, t.old_tex, t.ow, t.oh, 0, 0, 1.0f, cy, 1.0f - e);
-		draw_tex(ef, t.new_tex, t.nw, t.nh, 0, 0, 1.0f, cy, e);
+		draw_tex(ef, t.old_tex, t.ow, t.oh, oxo, oyo, 1.0f, cy, 1.0f - e);
+		draw_tex(ef, t.new_tex, t.nw, t.nh, oxn, oyn, 1.0f, cy, e);
 		break;
 	}
 	case TR_SCROLL: { // slot reel: old rolls up and out, new rolls up from below
 		float e = ease_out(p);
-		draw_tex(ef, t.old_tex, t.ow, t.oh, 0, -e * fh, 1.0f, cy, 1.0f);
-		draw_tex(ef, t.new_tex, t.nw, t.nh, 0, fh - e * fh, 1.0f, cy, 1.0f);
+		draw_tex(ef, t.old_tex, t.ow, t.oh, oxo, oyo - e * fh, 1.0f, cy, 1.0f);
+		draw_tex(ef, t.new_tex, t.nw, t.nh, oxn, oyn + fh - e * fh, 1.0f, cy, 1.0f);
 		break;
 	}
 	case TR_FLIP: { // flip-board: old folds shut, new folds open
 		float s = std::cos(p * 3.14159265f);
 		if (s > 0.0f)
-			draw_tex(ef, t.old_tex, t.ow, t.oh, 0, 0, std::max(s, 0.001f), cy, 1.0f);
+			draw_tex(ef, t.old_tex, t.ow, t.oh, oxo, oyo, std::max(s, 0.001f), cy, 1.0f);
 		else
-			draw_tex(ef, t.new_tex, t.nw, t.nh, 0, 0, std::max(-s, 0.001f), cy, 1.0f);
+			draw_tex(ef, t.new_tex, t.nw, t.nh, oxn, oyn, std::max(-s, 0.001f), cy, 1.0f);
 		break;
 	}
 	case TR_BLINK: {
 		// New value shows at once, then: off 1 s, on 1 s, off 1 s, back on (stays on).
 		bool on = elapsed_ms < 500.0f || (elapsed_ms >= 1500.0f && elapsed_ms < 2500.0f);
 		if (on)
-			draw_tex(ef, t.new_tex, t.nw, t.nh, 0, 0, 1.0f, cy, 1.0f);
+			draw_tex(ef, t.new_tex, t.nw, t.nh, oxn, oyn, 1.0f, cy, 1.0f);
 		break;
 	}
 	case TR_HIGHLIGHT:
-		draw_solid(W, H, d->cfg.hl_color, 1.0f - p);
-		draw_tex(ef, t.new_tex, t.nw, t.nh, 0, 0, 1.0f, cy, 1.0f);
+		gs_matrix_push();
+		gs_matrix_translate3f(oxn, oyn, 0.0f);
+		draw_solid(t.nw, t.nh, d->cfg.hl_color, 1.0f - p);
+		gs_matrix_pop();
+		draw_tex(ef, t.new_tex, t.nw, t.nh, oxn, oyn, 1.0f, cy, 1.0f);
 		break;
 	default:
-		draw_tex(ef, t.new_tex, t.nw, t.nh, 0, 0, 1.0f, cy, 1.0f);
+		draw_tex(ef, t.new_tex, t.nw, t.nh, oxn, oyn, 1.0f, cy, 1.0f);
 		break;
 	}
 
@@ -1501,6 +1513,8 @@ static void st_update(void *data, obs_data_t *s)
 	c.trim_ws = obs_data_get_bool(s, "trim");
 	c.transition = (int)obs_data_get_int(s, "transition");
 	c.ms = (int)obs_data_get_int(s, "transition_ms");
+	c.halign = (int)obs_data_get_int(s, "tr_halign");
+	c.valign = (int)obs_data_get_int(s, "tr_valign");
 	c.hl_color = (uint32_t)obs_data_get_int(s, "highlight_color");
 
 	obs_data_t *is = nullptr;
@@ -1565,6 +1579,8 @@ static void common_defaults(obs_data_t *s)
 	obs_data_set_default_string(s, "fallback", "");
 	obs_data_set_default_int(s, "transition", TR_NONE);
 	obs_data_set_default_int(s, "transition_ms", 400);
+	obs_data_set_default_int(s, "tr_halign", 1);
+	obs_data_set_default_int(s, "tr_valign", 1);
 	obs_data_set_default_int(s, "highlight_color", (long long)0xFF00FFFFLL);
 }
 
@@ -1692,6 +1708,15 @@ static obs_properties_t *st_properties(void *data)
 	obs_property_list_add_int(pt, "Highlight", TR_HIGHLIGHT);
 	obs_property_t *pd = obs_properties_add_int_slider(p, "transition_ms", "Transition Duration (ms)", 50, 3000, 10);
 	obs_property_set_long_description(pd, "Not used by Blink, which always runs: value shows, off 1 s, on 1 s, off 1 s, on");
+	obs_property_t *ph = obs_properties_add_list(p, "tr_halign", "Transition Horizontal Alignment", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_set_long_description(ph, "Where old/new content of different widths sits during a transition. Match your item: Center for a centered bounding box, Left if the item is anchored to its left edge.");
+	obs_property_list_add_int(ph, "Left", 0);
+	obs_property_list_add_int(ph, "Center", 1);
+	obs_property_list_add_int(ph, "Right", 2);
+	obs_property_t *pv = obs_properties_add_list(p, "tr_valign", "Transition Vertical Alignment", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(pv, "Top", 0);
+	obs_property_list_add_int(pv, "Middle", 1);
+	obs_property_list_add_int(pv, "Bottom", 2);
 	obs_properties_add_color_alpha(p, "highlight_color", "Highlight Color");
 
 	if (!d->is_image && d->inner) {
