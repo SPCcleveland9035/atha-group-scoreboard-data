@@ -1135,6 +1135,7 @@ static void draw_solid(uint32_t w, uint32_t h, uint32_t abgr, float fade)
 
 struct Cfg {
 	std::string src, key, prefix, suffix, fallback;
+	std::string backup_key; // image sources: element tried when no image matches the main one
 	std::string image_folder, fallback_image;
 	bool upper = false;
 	bool trim_ws = true;
@@ -1293,21 +1294,38 @@ static void refresh(st_data *d, bool force)
 
 	std::string out;
 	if (d->is_image) {
-		if (got) {
-			// Relay teams "HAR A".."HAR D": HAR is looked up in abbreviations.json
-			// ("HAR":"Harnagy") -> Harnagy.png, then HAR.png, then the full value.
+		// Relay teams "HAR A".."HAR D": HAR is looked up in abbreviations.json
+		// ("HAR":"Harnagy") -> Harnagy.png, then HAR.png, then the full value.
+		auto resolve = [&](std::string v) -> std::string {
+			if (c.trim_ws)
+				v = trim(v);
+			if (v.empty())
+				return "";
 			std::vector<std::string> cands;
-			std::string abbr = relay_team(value), name;
+			std::string abbr = relay_team(v), name;
 			if (!abbr.empty()) {
 				if (abbr_lookup(abbr, name))
 					cands.push_back(name);
 				cands.push_back(abbr);
 			}
-			cands.push_back(value);
+			cands.push_back(v);
 			for (const auto &cand : cands) {
-				out = find_image(c.image_folder, cand);
-				if (!out.empty())
-					break;
+				std::string f = find_image(c.image_folder, cand);
+				if (!f.empty())
+					return f;
+			}
+			return "";
+		};
+
+		if (got)
+			out = resolve(value);
+
+		// Backup element (e.g. relays put the team name in the last-name field).
+		if (out.empty() && have_idx && !c.backup_key.empty()) {
+			std::string bv;
+			if (cache_lookup(idx, c.backup_key, bv)) {
+				found = true;
+				out = resolve(bv);
 			}
 		}
 		if (out.empty())
@@ -1525,6 +1543,7 @@ static void st_update(void *data, obs_data_t *s)
 	Cfg c;
 	c.src = obs_data_get_string(s, "source");
 	c.key = obs_data_get_string(s, "element");
+	c.backup_key = obs_data_get_string(s, "backup_element");
 	c.prefix = obs_data_get_string(s, "prefix");
 	c.suffix = obs_data_get_string(s, "suffix");
 	c.fallback = obs_data_get_string(s, "fallback");
@@ -1626,20 +1645,10 @@ static void si_defaults(obs_data_t *s)
 
 /* ---- properties ---- */
 
-static void populate(obs_properties_t *props, obs_data_t *s)
+static void fill_list(obs_property_t *lp, const std::vector<Entry> &es, bool ok, const std::string &cur,
+		      const std::string &filt, bool optional, const std::string &folder, const std::string &src)
 {
-	obs_property_t *lp = obs_properties_get(props, "element");
-	if (!lp)
-		return;
 	obs_property_list_clear(lp);
-
-	std::string folder = get_folder();
-	std::string src = obs_data_get_string(s, "source");
-	std::string cur = obs_data_get_string(s, "element");
-	std::string filt = lower(obs_data_get_string(s, "filter"));
-
-	std::vector<Entry> es;
-	bool ok = load_entries(folder, src, es);
 	bool have_cur = false;
 
 	for (const auto &e : es) {
@@ -1669,6 +1678,28 @@ static void populate(obs_properties_t *props, obs_data_t *s)
 					   : std::string("(can't read ") + (sd ? sd->file : "file") + " in the data folder)";
 		obs_property_list_insert_string(lp, 0, name.c_str(), "");
 	}
+	if (optional)
+		obs_property_list_insert_string(lp, 0, "(none)", "");
+}
+
+static void populate(obs_properties_t *props, obs_data_t *s)
+{
+	obs_property_t *lp = obs_properties_get(props, "element");
+	obs_property_t *bp = obs_properties_get(props, "backup_element"); // image sources only
+	if (!lp && !bp)
+		return;
+
+	std::string folder = get_folder();
+	std::string src = obs_data_get_string(s, "source");
+	std::string filt = lower(obs_data_get_string(s, "filter"));
+
+	std::vector<Entry> es;
+	bool ok = load_entries(folder, src, es);
+
+	if (lp)
+		fill_list(lp, es, ok, obs_data_get_string(s, "element"), filt, false, folder, src);
+	if (bp)
+		fill_list(bp, es, ok, obs_data_get_string(s, "backup_element"), filt, true, folder, src);
 }
 
 static bool on_changed(obs_properties_t *props, obs_property_t *, obs_data_t *s)
@@ -1709,6 +1740,8 @@ static obs_properties_t *st_properties(void *data)
 	obs_properties_add_button2(p, "refresh", "Reload Element List", on_refresh_clicked, d);
 
 	if (d->is_image) {
+		obs_property_t *pbk = obs_properties_add_list(p, "backup_element", "Backup Element (used if no image is found)", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+		obs_property_set_long_description(pbk, "If nothing matches the Element above, this element is tried the same way (e.g. a relay's team name is in the last-name field)");
 		obs_property_t *pf = obs_properties_add_path(p, "image_folder", "Image Folder", OBS_PATH_DIRECTORY, nullptr, nullptr);
 		obs_property_set_long_description(pf, "Looks for <value>.png (also jpg, jpeg, webp, gif, bmp, svg, tga). Example: hscore = 7 shows 7.png");
 		obs_properties_add_path(p, "fallback_image", "Image If Not Found (optional)", OBS_PATH_FILE,
