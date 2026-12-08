@@ -1063,6 +1063,7 @@ struct Trans {
 	gs_texture_t *new_tex = nullptr;
 	uint32_t ow = 0, oh = 0, nw = 0, nh = 0;
 	bool active = false;
+	int kind = TR_FADE; // transition type of the running animation
 	uint64_t start = 0;
 };
 
@@ -1139,6 +1140,7 @@ struct Cfg {
 	bool trim_ws = true;
 	int transition = TR_NONE;
 	int ms = 400;
+	int from_blank = -1; // transition used when the previous value was blank (-1 = same as normal)
 	int halign = 1; // transition layout when old/new sizes differ: 0 left, 1 center, 2 right
 	int valign = 1; // 0 top, 1 middle, 2 bottom
 	uint32_t hl_color = 0xFF00FFFF; // ABGR: opaque yellow
@@ -1166,8 +1168,10 @@ struct st_data {
 	std::string shown;
 	bool primed = false;
 	bool pushed_once = false;
+	bool warmed = false;
 	bool pending = false;
 	std::string pending_text;
+	int pending_kind = TR_NONE;
 	Trans tr;
 };
 
@@ -1341,8 +1345,15 @@ static void refresh(st_data *d, bool force)
 	d->waited = 0;
 	record_seen();
 
+	// Which transition? A different one can be used when blank content gets text.
+	int kind = c.transition;
+	bool prev_blank = trim(target).empty();
+	bool now_blank = trim(out).empty();
+	if (prev_blank && !now_blank && c.from_blank >= 0)
+		kind = c.from_blank;
+
 	// Settings edits, missing data, first value, or no transition: switch immediately.
-	if (force || !d->primed || !found || c.transition == TR_NONE) {
+	if (force || !d->primed || !found || kind == TR_NONE) {
 		uint64_t t0 = os_gettime_ns();
 		d->pending = false;
 		d->tr.active = false;
@@ -1354,6 +1365,7 @@ static void refresh(st_data *d, bool force)
 
 	d->pending = true;
 	d->pending_text = out;
+	d->pending_kind = kind;
 	budget_spend(1000000); // a transition costs about a re-render
 }
 
@@ -1371,6 +1383,7 @@ static void begin_swap(st_data *d)
 	t.old_tex = capture(t.old_tr, d->inner, t.ow, t.oh);
 	push_value(d, d->pending_text);
 	t.new_tex = capture(t.new_tr, d->inner, t.nw, t.nh);
+	t.kind = d->pending_kind;
 	t.start = os_gettime_ns();
 	t.active = true;
 }
@@ -1399,13 +1412,19 @@ static bool render_transition(st_data *d)
 	uint32_t W = std::max(t.ow, t.nw), H = std::max(t.oh, t.nh);
 	// Blink has a fixed timeline (see below); the others use the duration setting.
 	const float kBlinkTotalMs = 3500.0f;
-	float dur = (d->cfg.transition == TR_BLINK) ? kBlinkTotalMs : (float)std::max(50, d->cfg.ms);
+	float dur = (t.kind == TR_BLINK) ? kBlinkTotalMs : (float)std::max(50, d->cfg.ms);
 	float elapsed_ms = (float)((double)(os_gettime_ns() - t.start) / 1000000.0);
 	float p = elapsed_ms / dur;
-	if (!ef || p >= 1.0f || !W || !H) {
+	if (!ef || !W || !H) {
 		t.active = false;
 		return false;
 	}
+	// OBS positions the item using the size we reported at the start of the frame,
+	// so draw the finished state one more time at the transition canvas size and
+	// only then hand over to the plain render (whose size is reported next frame).
+	const bool last = p >= 1.0f;
+	if (last)
+		p = 1.0f;
 
 	if (!t.comp_tr)
 		t.comp_tr = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
@@ -1430,7 +1449,7 @@ static bool render_transition(st_data *d)
 	const float oxo = (float)(W - t.ow) * hf, oyo = (float)(H - t.oh) * vf;
 	const float oxn = (float)(W - t.nw) * hf, oyn = (float)(H - t.nh) * vf;
 
-	switch (d->cfg.transition) {
+	switch (t.kind) {
 	case TR_FADE: {
 		float e = smooth(p);
 		draw_tex(ef, t.old_tex, t.ow, t.oh, oxo, oyo, 1.0f, cy, 1.0f - e);
@@ -1453,7 +1472,7 @@ static bool render_transition(st_data *d)
 	}
 	case TR_BLINK: {
 		// New value shows at once, then: off 1 s, on 1 s, off 1 s, back on (stays on).
-		bool on = elapsed_ms < 500.0f || (elapsed_ms >= 1500.0f && elapsed_ms < 2500.0f);
+		bool on = last || elapsed_ms < 500.0f || (elapsed_ms >= 1500.0f && elapsed_ms < 2500.0f);
 		if (on)
 			draw_tex(ef, t.new_tex, t.nw, t.nh, oxn, oyn, 1.0f, cy, 1.0f);
 		break;
@@ -1484,6 +1503,8 @@ static bool render_transition(st_data *d)
 			gs_draw_sprite(ct, 0, W, H);
 		gs_blend_state_pop();
 	}
+	if (last)
+		t.active = false;
 	return true;
 }
 
@@ -1513,6 +1534,7 @@ static void st_update(void *data, obs_data_t *s)
 	c.trim_ws = obs_data_get_bool(s, "trim");
 	c.transition = (int)obs_data_get_int(s, "transition");
 	c.ms = (int)obs_data_get_int(s, "transition_ms");
+	c.from_blank = (int)obs_data_get_int(s, "transition_blank");
 	c.halign = (int)obs_data_get_int(s, "tr_halign");
 	c.valign = (int)obs_data_get_int(s, "tr_valign");
 	c.hl_color = (uint32_t)obs_data_get_int(s, "highlight_color");
@@ -1579,6 +1601,7 @@ static void common_defaults(obs_data_t *s)
 	obs_data_set_default_string(s, "fallback", "");
 	obs_data_set_default_int(s, "transition", TR_NONE);
 	obs_data_set_default_int(s, "transition_ms", 400);
+	obs_data_set_default_int(s, "transition_blank", -1);
 	obs_data_set_default_int(s, "tr_halign", 1);
 	obs_data_set_default_int(s, "tr_valign", 1);
 	obs_data_set_default_int(s, "highlight_color", (long long)0xFF00FFFFLL);
@@ -1706,6 +1729,15 @@ static obs_properties_t *st_properties(void *data)
 	obs_property_list_add_int(pt, "Flip", TR_FLIP);
 	obs_property_list_add_int(pt, "Blink", TR_BLINK);
 	obs_property_list_add_int(pt, "Highlight", TR_HIGHLIGHT);
+	obs_property_t *pb = obs_properties_add_list(p, "transition_blank", "Transition When Blank Becomes Text", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_set_long_description(pb, "Used instead of the transition above when the previous value was empty and now has content (for example when results page in)");
+	obs_property_list_add_int(pb, "Same as above", -1);
+	obs_property_list_add_int(pb, "None (instant)", TR_NONE);
+	obs_property_list_add_int(pb, "Fade", TR_FADE);
+	obs_property_list_add_int(pb, "Scroll (slot reel)", TR_SCROLL);
+	obs_property_list_add_int(pb, "Flip", TR_FLIP);
+	obs_property_list_add_int(pb, "Blink", TR_BLINK);
+	obs_property_list_add_int(pb, "Highlight", TR_HIGHLIGHT);
 	obs_property_t *pd = obs_properties_add_int_slider(p, "transition_ms", "Transition Duration (ms)", 50, 3000, 10);
 	obs_property_set_long_description(pd, "Not used by Blink, which always runs: value shows, off 1 s, on 1 s, off 1 s, on");
 	obs_property_t *ph = obs_properties_add_list(p, "tr_halign", "Transition Horizontal Alignment", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
@@ -1758,7 +1790,30 @@ static void st_tick(void *data, float)
 	}
 	if (force)
 		d->seen_idx = -1;
+
+	// Create the transition effect/textures ahead of the first use (avoids a hitch).
+	if (!d->warmed && (d->cfg.transition != TR_NONE || d->cfg.from_blank > 0)) {
+		d->warmed = true;
+		obs_enter_graphics();
+		get_mult_effect();
+		if (!d->tr.comp_tr)
+			d->tr.comp_tr = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+		if (!d->tr.old_tr)
+			d->tr.old_tr = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+		if (!d->tr.new_tr)
+			d->tr.new_tr = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+		obs_leave_graphics();
+	}
+
 	refresh(d, force);
+
+	// Begin the transition here, before the scene asks for our size this frame,
+	// so the very first animated frame is already laid out for the larger canvas.
+	if (d->pending) {
+		obs_enter_graphics();
+		begin_swap(d);
+		obs_leave_graphics();
+	}
 }
 
 static void st_render(void *data, gs_effect_t *)
@@ -1766,8 +1821,6 @@ static void st_render(void *data, gs_effect_t *)
 	auto *d = (st_data *)data;
 	if (!d->inner)
 		return;
-	if (d->pending)
-		begin_swap(d);
 	if (d->tr.active && render_transition(d))
 		return;
 	obs_source_video_render(d->inner);
