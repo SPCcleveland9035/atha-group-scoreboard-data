@@ -84,6 +84,7 @@ static const SrcDef kSources[] = {
 	{"hk", "StatCrew Hockey", "hkgame.xml"},
 	{"fl", "FinishLynx", "results.json"},
 	{"fbstats", "Atha-Group Football Stats", "stats.json"},
+	{"hytek", "HyTek Meet Manager TF", "hytek.json"},
 };
 
 static const SrcDef *find_src(const std::string &id)
@@ -222,8 +223,8 @@ static std::string json_friendly_label(const std::string &name)
 	if (const char *f = friendly_json(name))
 		return f;
 
-	// FinishLynx: Slot<N><Field>, e.g. Slot3Name -> "Slot 3 Name"
-	if (name.size() > 5 && name.compare(0, 4, "Slot") == 0 && std::isdigit((unsigned char)name[4])) {
+	// FinishLynx "Slot3Name" / HyTek "slot3Name" -> "Slot 3 Name"
+	if (name.size() > 5 && lower(name.substr(0, 4)) == "slot" && std::isdigit((unsigned char)name[4])) {
 		size_t i = 4;
 		while (i < name.size() && std::isdigit((unsigned char)name[i]))
 			i++;
@@ -232,7 +233,16 @@ static std::string json_friendly_label(const std::string &name)
 		return "Slot " + name.substr(4, i - 4) + " " + field;
 	}
 
+	// HyTek: record<N><Field>, e.g. record1Person -> "Record 1 Person"
+	if (name.size() > 7 && name.compare(0, 6, "record") == 0 && std::isdigit((unsigned char)name[6])) {
+		size_t i = 6;
+		while (i < name.size() && std::isdigit((unsigned char)name[i]))
+			i++;
+		return "Record " + name.substr(6, i - 6) + " " + camel_split(name.substr(i));
+	}
+
 	static const std::unordered_map<std::string, const char *> fl = {
+		{"eventName", "Event Name"}, {"eventRound", "Event Round"}, {"eventHeat", "Event Heat"},
 		{"Status", "Status"},         {"EventName", "Event Name"},   {"WindInformation", "Wind"},
 		{"EventNo", "Event Number"},  {"RoundNo", "Round Number"},   {"HeatNo", "Heat Number"},
 		{"EventRoundHeat", "Event-Round-Heat"}, {"TimingMode", "Timing Mode"},
@@ -663,6 +673,27 @@ static bool load_entries(const std::string &folder, const std::string &srcid, st
 		flatten_json(j, "", "", out);
 		obs_data_release(j);
 
+		if (srcid == "hytek") {
+			// Always offer slots 1-10 and records 1-4, even when the file has blanks or omits them.
+			static const char *slot_fields[] = {"Lane", "Name", "Team", "Result", "Place"};
+			static const char *rec_fields[] = {"Name", "Result", "Person"};
+			std::unordered_set<std::string> have;
+			for (const auto &e : out)
+				have.insert(e.key);
+			for (int i = 1; i <= 10; i++)
+				for (const char *f : slot_fields) {
+					std::string k = "slot" + std::to_string(i) + f;
+					if (!have.count(k))
+						out.push_back({k, json_friendly_label(k) + " (" + k + ")", ""});
+				}
+			for (int i = 1; i <= 4; i++)
+				for (const char *f : rec_fields) {
+					std::string k = "record" + std::to_string(i) + f;
+					if (!have.count(k))
+						out.push_back({k, json_friendly_label(k) + " (" + k + ")", ""});
+				}
+		}
+
 		if (srcid == "fl") {
 			// FinishLynx supports up to 10 lanes: always offer Slot1..Slot10,
 			// even when the current file has fewer (they read as blank).
@@ -774,7 +805,7 @@ static void open_settings_cb(void *)
 	form->addRow("Data folder:", row);
 
 	auto *note = new QLabel("Looks for scoreboard.json, bbgame.xml, sogame.xml, vbgame.xml, fbgame.xml, "
-				"hkgame.xml, results.json, stats.json and abbreviations.json in this folder.",
+				"hkgame.xml, results.json, stats.json, hytek.json and abbreviations.json in this folder.",
 				&dlg);
 	note->setWordWrap(true);
 	form->addRow(note);
@@ -1308,6 +1339,8 @@ static void refresh(st_data *d, bool force)
 					cands.push_back(name);
 				cands.push_back(abbr);
 			}
+			else if (abbr_lookup(v, name))
+				cands.push_back(name); // plain abbreviation, e.g. HyTek team "HAR" -> Harnagy.png
 			cands.push_back(v);
 			for (const auto &cand : cands) {
 				std::string f = find_image(c.image_folder, cand);
